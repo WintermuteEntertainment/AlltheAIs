@@ -3,7 +3,7 @@ import asyncio
 import time
 import random
 
-from agents.agent_base import  Agent
+#from agents.agent_base import  Agent
 from cli_app import CLIOutput
 
 class TimConsole(Agent):
@@ -31,3 +31,5 @@ class TimConsole(Agent):
 
     def receive(self, event):
         print(f"[TimConsole] Received event: {event}")
+
+
