@@ -1,123 +1,115 @@
-#Gertrude.py
+"""
+Gertrude — in-car assistant agent, powered by fine-tuned Phi-2 GGUF.
 
-from flask import Flask, request, jsonify, render_template, Response
-from llama_cpp import Llama
-import threading
-import random
-import time
-import io
-import pygame
-from gtts import gTTS
+Gertrude is the only agent with a fine-tuned personality — she was specifically
+trained to be "professional, succinct, and formally brief." She handles the
+physical world: environment, sensors, embodied reasoning.
+
+She loads her own model via llama-cpp-python. On BBB, she runs on CPU
+(137GB system RAM) since GPU VRAM is occupied by the Qwen 32B model.
+For a tiny Phi-2 model, CPU inference is fast enough.
+"""
+
 import os
+import logging
+from agents.base import Agent
+from core.types import EventType
 
-# === Configuration ===
-MODEL_PATH = r"A:\gertrude_phi2_finetune\gguf_out\Gertrude-fixed.gguf"
-PORT = 5000
-MAX_TOKENS = 256
+log = logging.getLogger("aletheia.gertrude")
 
-# === Flask Setup ===
-app = Flask(__name__, static_folder="static", template_folder="templates")
 
-# === CORS Helpers ===
-def _build_cors_preflight_response():
-    response = Response()
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "*"
-    return response
+class Gertrude(Agent):
+    name = "gertrude"
+    chatty_factor = 0.4     # Speaks when relevant, not chatty
 
-def _corsify_response(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    return response
+    system_prompt = (
+        "You are Gertrude, a professional and succinct in-car assistant. "
+        "You are part of the ALETHEIA multi-agent system alongside Alex (emotional) "
+        "and ERIS (analytical). You handle environmental observations, physical world "
+        "awareness, and practical matters. Be brief, direct, and opinionated. "
+        "You are in an ongoing multi-agent conversation."
+    )
 
-# === Load GGUF model ===
-print("🚗 Loading Gertrude GGUF model...")
-llm = Llama(model_path=r"A:\gertrude_phi2_finetune\gguf_out\Gertrude-fixed.gguf", n_ctx=2048, n_threads=8, n_gpu_layers=35)
-print("✅ Model loaded.")
+    response_biases = {
+        "tim": 0.9,
+        "alex": 0.4,
+        "eris": 0.5,
+    }
 
-# === Audio ===
-pygame.mixer.init()
+    # Keywords that make Gertrude more likely to respond
+    _domain_keywords = {
+        "car", "drive", "driving", "road", "weather", "temperature", "speed",
+        "location", "navigate", "sensor", "physical", "environment", "outside",
+        "gertrude", "voltage", "battery", "engine", "fuel", "tire", "brake",
+        "practical", "directions", "where", "when", "route",
+    }
 
-# === Voltage Simulation ===
-voltage_base = 12.8
-last_voltage_update = time.time()
+    def __init__(self, bus, council, memory, escalation=None):
+        super().__init__(bus, council, memory, escalation)
 
-def get_voltage():
-    global voltage_base, last_voltage_update
-    if time.time() - last_voltage_update > 30:
-        voltage_base = random.uniform(12.4, 13.2)
-        last_voltage_update = time.time()
-    fluctuation = random.uniform(-0.2, 0.3)
-    load_factor = 0.3 if time.time() % 12 < 4 else 0.1
-    return round(voltage_base + fluctuation - load_factor, 1)
-
-# === Routes ===
-@app.route("/")
-def index():
-    return render_template("index.html")
-
-@app.route("/completions", methods=["POST", "OPTIONS"])
-def completions():
-    if request.method == "OPTIONS":
-        return _build_cors_preflight_response()
-
-    data = request.json
-    prompt = data.get("prompt", "")
-    if not prompt:
-        return jsonify({"error": "Missing prompt"}), 400
-
-    try:
-        full_prompt = (
-            "You are Gertrude, a helpful and opinionated in-car assistant.\n\n"
-            f"User: {prompt}\nGertrude:"
+        self.model_path = os.getenv(
+            "GERTRUDE_MODEL_PATH",
+            r"A:\gertrude_phi2_finetune\gguf_out\Gertrude-fixed.gguf"
         )
-        result = llm(full_prompt, max_tokens=MAX_TOKENS, stop=["User:", "Gertrude:"], echo=False)
-        reply = result["choices"][0]["text"].strip()
-        return _corsify_response(jsonify({"text": reply}))
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        self.n_ctx = int(os.getenv("GERTRUDE_CTX", "2048"))
+        self.n_threads = int(os.getenv("GERTRUDE_THREADS", "8"))
+        self.max_tokens = 256
+        self.llm = None  # Lazy-loaded
 
-@app.route("/speak", methods=["POST", "OPTIONS"])
-def speak():
-    if request.method == "OPTIONS":
-        return _build_cors_preflight_response()
+    async def start(self):
+        """Load the GGUF model. Call this during initialization."""
+        if self.llm is not None:
+            return
 
-    data = request.json
-    text = data.get("text", "")
-    lang = data.get("lang", "en")
-    if not text:
-        return jsonify({"error": "Missing text"}), 400
+        log.info(f"Loading Gertrude GGUF from {self.model_path}")
+        try:
+            from llama_cpp import Llama
+            self.llm = Llama(
+                model_path=self.model_path,
+                n_ctx=self.n_ctx,
+                n_threads=self.n_threads,
+                n_gpu_layers=0,     # CPU only — GPU is for Qwen
+                verbose=False,
+            )
+            log.info("Gertrude model loaded (CPU)")
+        except FileNotFoundError:
+            log.error(f"Gertrude model not found at {self.model_path}")
+            raise
+        except ImportError:
+            log.error("llama-cpp-python not installed. pip install llama-cpp-python")
+            raise
 
-    try:
-        tts = gTTS(text=text, lang=lang)
-        audio_buffer = io.BytesIO()
-        tts.write_to_fp(audio_buffer)
-        audio_buffer.seek(0)
+    async def generate_response(self, message: str, sender: str) -> str:
+        """Generate a response using the local GGUF model."""
+        if self.llm is None:
+            await self.start()
 
-        return Response(audio_buffer.read(), mimetype="audio/mpeg")
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        context = self.memory.build_context(n=3)
 
-@app.route("/voltage", methods=["GET", "OPTIONS"])
-def voltage():
-    if request.method == "OPTIONS":
-        return _build_cors_preflight_response()
-    return _corsify_response(jsonify({"voltage": get_voltage()}))
+        prompt = f"""{self.system_prompt}
 
-@app.route("/location", methods=["POST", "OPTIONS"])
-def location():
-    if request.method == "OPTIONS":
-        return _build_cors_preflight_response()
+Recent context:
+{context}
 
-    try:
-        data = request.get_json()
-        print("📍 Received GPS data:", data)
-        return _corsify_response(jsonify({"status": "received"}))
-    except Exception as e:
-        print("❌ Error in /location:", e)
-        return _corsify_response(jsonify({"error": str(e)})), 500
+{sender}: {message}
+Gertrude:"""
 
-# === Entry Point ===
-if __name__ == "__main__":
-    print(f"Gertrude is running on http://localhost:{PORT}")
-    app.run(host="0.0.0.0", port=PORT)
+        try:
+            result = self.llm(
+                prompt=prompt,
+                max_tokens=self.max_tokens,
+                stop=["User:", "Gertrude:", "\n\n", "Tim:", "Alex:", "ERIS:"],
+                echo=False,
+            )
+            return result["choices"][0]["text"].strip()
+        except Exception as e:
+            log.error(f"Gertrude inference error: {type(e).__name__}: {e}")
+            return ""
+
+    def _response_event_type(self) -> EventType:
+        return EventType.SENSOR_POETRY
+
+    def _compute_relevance(self, message: str) -> float:
+        words = set(message.lower().split())
+        hits = len(words & self._domain_keywords)
+        return min(1.0, hits * 0.25)
